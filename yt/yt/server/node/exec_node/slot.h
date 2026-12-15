@@ -93,6 +93,10 @@ struct IUserSlot
         const std::vector<NDataNode::TArtifactKey>& layers,
         const TVolumePreparationOptions& options) = 0;
 
+    virtual TFuture<IVolumePtr> PreparePathMountedNbdVolume(
+        const TPathMountedNbdVolumeData& data,
+        TJobId jobId) = 0;
+
     virtual TFuture<IVolumePtr> PrepareGpuCheckVolume(
         const std::vector<NDataNode::TArtifactKey>& layers,
         const TVolumePreparationOptions& options) = 0;

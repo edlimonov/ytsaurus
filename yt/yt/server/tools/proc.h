@@ -167,6 +167,26 @@ struct TChownChmodTool
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TChownRecursivelyConfig
+    : public NYTree::TYsonStruct
+{
+    TString Path;
+    int UserId;
+
+    REGISTER_YSON_STRUCT(TChownRecursivelyConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TChownRecursivelyConfig)
+
+struct TChownRecursivelyTool
+{
+    void operator()(TChownRecursivelyConfigPtr config) const;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TGetDirectorySizesAsRootConfig
     : public NYTree::TYsonStruct
 {

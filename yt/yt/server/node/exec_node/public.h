@@ -48,6 +48,18 @@ struct TVirtualSandboxData
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TDynamicTableNbdRootVolumeData
+{
+    TString DeviceId;
+    NYPath::TYPath TablePath;
+    i64 BlockSize = 0;
+    i64 MaxCachedBlockCount = 1024;
+    i64 ReadBatchSize = 0;
+    i64 WriteBatchSize = 0;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Data necessary to create NBD root volume.
 struct TSandboxNbdRootVolumeData
 {
@@ -69,8 +81,20 @@ struct TSandboxNbdRootVolumeData
 
     //! Params to get suitable data nodes from master.
     TDuration MasterRpcTimeout;
-    int MinDataNodeCount;
-    int MaxDataNodeCount;
+    int MinDataNodeCount = 0;
+    int MaxDataNodeCount = 0;
+
+    std::optional<TDynamicTableNbdRootVolumeData> DynamicTable;
+};
+
+struct TPathMountedNbdVolumeData
+{
+    TString VolumeId;
+    TString MountPath;
+    TString ExportId;
+    i64 Size = 0;
+    std::optional<TDynamicTableNbdRootVolumeData> DynamicTable;
+    std::optional<TSandboxNbdRootVolumeData> DataNode;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

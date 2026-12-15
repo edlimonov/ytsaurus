@@ -350,6 +350,8 @@ public:
             launcher->SetRoot(rootFS);
         }
 
+        launcher->SetBinds(Options_.Binds);
+
         // TODO(severovv): List not only nvidia devices by calling to GpuManager
         std::vector<TDevice> devices;
         for (const auto& descriptor : ListNvidiaGpuDevices()) {

@@ -703,6 +703,10 @@ private:
             portoSpec.mutable_place()->add_cfg()->set_place(place);
         }
 
+        for (const auto& bind : spec.Binds) {
+            addBind(bind);
+        }
+
         {
             auto* ulimit = portoSpec.mutable_ulimit()->add_ulimit();
             ulimit->set_type("core");

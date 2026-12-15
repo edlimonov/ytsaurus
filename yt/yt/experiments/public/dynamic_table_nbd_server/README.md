@@ -3,10 +3,33 @@
 ## Create dynamic table that will be storing NBD devices
 
 ```bash
-user@host:~$ yt create table //path/nbd_devices --attributes '{dynamic=%true;schema=[{name=device_id;type=int64;sort_order=ascending}; {name=block_id;type=int64;sort_order=ascending}; {name=block_payload;type=string;}]}'
+user@host:~$ yt create table //path/nbd_devices --attributes '{dynamic=%true;schema=<strict=%true;unique_keys=%true>[{name=device_id;type=int64;sort_order=ascending}; {name=block_id;type=int64;sort_order=ascending}; {name=block_payload;type=string;}]}'
 ```
 
 where `//path/nbd_devices` is the path to the dynamic table on cluster. It's important to use schema exactly like in the example above.
+
+For a persistent NBD volume mounted inside a job sandbox, use
+`prepare_dynamic_table_nbd_devices.sh` on a Linux host with `yt`, `nbd-client`,
+`mkfs.ext4`, and a built `dynamic_table_nbd_server`. The script creates and mounts
+the table if needed, then formats the selected device IDs as ext4:
+
+```bash
+./prepare_dynamic_table_nbd_devices.sh \
+    --yes-format \
+    --table-path //path/nbd_devices \
+    --task-name dynamic_table_nbd_test \
+    --job-count 1 \
+    --volume-id notebooks \
+    --size 1073741824
+```
+
+This prepares device ID `dynamic_table_nbd_test/0/notebooks`: task name, job
+cookie, and `nbd_volumes` key. `--size` must equal that volume's `disk_space` in
+the job spec. For another volume with a different size, run the script again with
+its own `--volume-id` and `--size`. The table may be shared by both volumes. Run
+the script only when provisioning new devices: `--yes-format` permits overwriting
+their existing filesystems. Omitting `--volume-id` keeps the legacy root NBD
+device ID format (`task/cookie`).
 
 ## Set SSD primary medium for dynamic table
 

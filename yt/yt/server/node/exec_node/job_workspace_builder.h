@@ -45,6 +45,7 @@ struct TJobWorkspaceBuildingContext
 
     std::vector<TArtifact> Artifacts;
     std::vector<NContainers::TBind> Binds;
+    std::vector<TPathMountedNbdVolumeData> PathMountedNbdVolumes;
     std::vector<NDataNode::TArtifactKey> RootVolumeLayerArtifactKeys;
     std::vector<NDataNode::TArtifactKey> GpuCheckVolumeLayerArtifactKeys;
     std::vector<TShellCommandConfigPtr> SetupCommands;
@@ -61,6 +62,7 @@ struct TJobWorkspaceBuildingResult
 {
     IVolumePtr RootVolume;
     IVolumePtr GpuCheckVolume;
+    std::vector<IVolumePtr> PathMountedVolumes;
     std::optional<TString> DockerImage;
     std::optional<TString> DockerImageId;
     std::vector<TString> TmpfsPaths;
@@ -120,6 +122,8 @@ protected:
     virtual TFuture<void> DoPrepareGpuCheckVolume() = 0;
 
     virtual TFuture<void> DoPrepareSandboxDirectories() = 0;
+
+    TFuture<void> DoPreparePathMountedNbdVolumes();
 
     virtual TFuture<void> DoRunSetupCommand() = 0;
 

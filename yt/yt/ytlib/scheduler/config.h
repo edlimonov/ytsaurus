@@ -782,6 +782,24 @@ void FromProto(TTmpfsVolumeConfig* tmpfsVolumeConfig, const NControllerAgent::NP
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TDynamicTableNbdDiskConfig
+    : public NYTree::TYsonStruct
+{
+    NYPath::TYPath TablePath;
+    i64 BlockSize;
+    i64 MaxCachedBlockCount;
+    i64 ReadBatchSize;
+    i64 WriteBatchSize;
+
+    REGISTER_YSON_STRUCT(TDynamicTableNbdDiskConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TDynamicTableNbdDiskConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TNbdDiskConfig
     : public NYTree::TYsonStruct
 {
@@ -797,6 +815,8 @@ struct TNbdDiskConfig
     TDuration MasterRpcTimeout;
     int MinDataNodeCount;
     int MaxDataNodeCount;
+
+    TDynamicTableNbdDiskConfigPtr DynamicTable;
 
     REGISTER_YSON_STRUCT(TNbdDiskConfig);
 
@@ -827,6 +847,37 @@ struct TDiskRequestConfig
 };
 
 DEFINE_REFCOUNTED_TYPE(TDiskRequestConfig)
+
+struct TNbdVolumeConfig
+    : public NYTree::TYsonStruct
+{
+    //! Size of the NBD device, independent of the local disk request.
+    i64 DiskSpace;
+    //! Data-node-backed volumes use this medium and optional account; dynamic-table-backed volumes do not.
+    std::optional<std::string> MediumName;
+    std::optional<int> MediumIndex;
+    std::optional<std::string> Account;
+    TNbdDiskConfigPtr NbdDisk;
+
+    REGISTER_YSON_STRUCT(TNbdVolumeConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TNbdVolumeConfig)
+
+struct TNbdVolumeMountConfig
+    : public NYTree::TYsonStruct
+{
+    TString VolumeId;
+    TString MountPath;
+
+    REGISTER_YSON_STRUCT(TNbdVolumeMountConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TNbdVolumeMountConfig)
 
 void ToProto(
     NProto::TDiskRequest* protoDiskRequest,
@@ -1457,6 +1508,10 @@ struct TUserJobSpec
     std::optional<i64> InodeLimit;
 
     TDiskRequestConfigPtr DiskRequest;
+
+    //! Additional NBD devices mounted inside the user sandbox; disk_request remains local.
+    THashMap<TString, TNbdVolumeConfigPtr> NbdVolumes;
+    std::vector<TNbdVolumeMountConfigPtr> NbdMounts;
 
     bool CopyFiles;
 

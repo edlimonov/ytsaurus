@@ -22,6 +22,7 @@
 #include <yt/yt/server/lib/nbd/image_reader.h>
 #include <yt/yt/server/lib/nbd/chunk_block_device.h>
 #include <yt/yt/server/lib/nbd/chunk_handler.h>
+#include <yt/yt/server/lib/nbd/dynamic_table_block_device.h>
 
 #include <yt/yt/server/lib/exec_node/config.h>
 
@@ -407,6 +408,20 @@ struct TPrepareNbdRootVolumeOptions
     //! Params for NBD requests to data nodes.
     TDuration DataNodeNbdServiceRpcTimeout;
     TDuration DataNodeNbdServiceMakeTimeout;
+    bool IsRoot = true;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TPrepareDynamicTableNbdRootVolumeOptions
+{
+    std::optional<TJobId> JobId;
+
+    i64 Size;
+    EFilesystemType Filesystem;
+    TString ExportId;
+    TDynamicTableNbdRootVolumeData DynamicTable;
+    bool IsRoot = true;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -492,6 +507,12 @@ static const TString VolumesName = "volumes";
 static const TString LayersName = "porto_layers";
 static const TString LayersMetaName = "layers_meta";
 static const TString VolumesMetaName = "volumes_meta";
+
+void PreparePortoPlace(const TString& path)
+{
+    NFS::MakeDirRecursive(NFS::CombinePaths(path, "porto_volumes"), 0755);
+    NFS::MakeDirRecursive(NFS::CombinePaths(path, "porto_storage"), 0755);
+}
 
 class TLayerLocation
     : public TDiskLocation
@@ -1017,9 +1038,8 @@ private:
             NFS::MakeDirRecursive(LayersPath_, 0755);
             NFS::MakeDirRecursive(VolumesMetaPath_, 0755);
             NFS::MakeDirRecursive(LayersMetaPath_, 0755);
-            // This is requires to use directory as place.
-            NFS::MakeDirRecursive(NFS::CombinePaths(Config_->Path, "porto_volumes"), 0755);
-            NFS::MakeDirRecursive(NFS::CombinePaths(Config_->Path, "porto_storage"), 0755);
+            // This is required to use directory as a Porto place.
+            PreparePortoPlace(Config_->Path);
 
             ValidateMinimumSpace();
 
@@ -1440,35 +1460,39 @@ private:
     {
         ValidateEnabled();
 
-        // Place overlayfs (upper and work directories) in root volume, if it is present.
-        std::optional<TString> placePath;
+        // Store overlayfs upper and work directories in root volume, if it is present.
+        // Keep using a regular Porto place since the root volume path is dynamic and is
+        // not necessarily permitted by the client container's place policy.
+        TString rootVolumeStoragePath;
         for (const auto& overlayData : overlayDataArray) {
             if (overlayData.IsVolume() && overlayData.GetVolume()->IsRootVolume()) {
-                if (placePath) {
+                if (rootVolumeStoragePath) {
                     THROW_ERROR_EXCEPTION("Can not have multiple root volumes in overlay volume")
-                        << TErrorAttribute("first_root_volume", placePath)
+                        << TErrorAttribute("first_root_volume", rootVolumeStoragePath)
                         << TErrorAttribute("second_root_volume", overlayData.GetPath());
                 }
-                // See PORTO-460 for "//" prefix.
-                placePath = "//" + overlayData.GetPath();
+
+                rootVolumeStoragePath = NFS::CombinePaths(overlayData.GetPath(), "overlay");
+                NFS::MakeDirRecursive(rootVolumeStoragePath, 0755);
             }
         }
 
-        if (!placePath) {
-            if (options.SlotPath && options.EnableRootVolumeDiskQuota) {
-                // Place overlayfs (upper and work directories) in user slot.
-                placePath = "//" + NFS::CombinePaths(ToString(options.SlotPath.value()), "overlay");
-            } else {
-                placePath = PlacePath_;
-            }
+        TString placePath = PlacePath_;
+        if (!rootVolumeStoragePath && options.SlotPath && options.EnableRootVolumeDiskQuota) {
+            // Place overlayfs (upper and work directories) in user slot.
+            placePath = "//" + NFS::CombinePaths(ToString(options.SlotPath.value()), "overlay");
         }
 
         THashMap<TString, TString> volumeProperties = {
             {"backend", "overlay"},
             {"user", ToString(options.UserId)},
             {"permissions", "0777"},
-            {"place", placePath.value()},
+            {"place", placePath},
         };
+
+        if (rootVolumeStoragePath) {
+            volumeProperties["storage"] = rootVolumeStoragePath;
+        }
 
         // NB: Root volume quota is independent from sandbox quota but enforces the same limits.
         if (options.EnableRootVolumeDiskQuota) {
@@ -1489,7 +1513,7 @@ private:
             overlayDataArray.begin(),
             overlayDataArray.end(),
             [] (TStringBuilderBase* builder, const TOverlayData& volumeOrLayer) {
-                // Do not add root volume to overlayfs layers, it will be used as a "place".
+                // Do not add root volume to overlayfs layers, it is used as writable storage.
                 if (!volumeOrLayer.IsVolume() || !volumeOrLayer.GetVolume()->IsRootVolume()) {
                     builder->AppendString(volumeOrLayer.GetPath());
                 }
@@ -3209,15 +3233,71 @@ public:
         return LayerCache_->IsEnabled();
     }
 
+    TFuture<IVolumePtr> PreparePathMountedNbdVolume(
+        const TPathMountedNbdVolumeData& data,
+        TJobId jobId) override
+    {
+        auto tag = TGuid::Create();
+        TFuture<TOverlayData> volumeFuture;
+        if (data.DynamicTable) {
+            volumeFuture = PrepareDynamicTableNbdRootVolume(
+                tag,
+                TPrepareDynamicTableNbdRootVolumeOptions{
+                    .JobId = jobId,
+                    .Size = data.Size,
+                    .Filesystem = ::NYT::NNbd::EFilesystemType::Ext4,
+                    .ExportId = data.ExportId,
+                    .DynamicTable = *data.DynamicTable,
+                    .IsRoot = false,
+                });
+        } else {
+            YT_VERIFY(data.DataNode);
+            volumeFuture = PrepareNbdSession(*data.DataNode).Apply(BIND(
+                [this, this_ = MakeStrong(this), tag, jobId, nbdData = *data.DataNode]
+                (const TErrorOr<std::optional<std::tuple<IChannelPtr, TSessionId>>>& rspOrError) {
+                    THROW_ERROR_EXCEPTION_IF_FAILED(rspOrError);
+                    const auto& response = rspOrError.Value();
+                    if (!response) {
+                        THROW_ERROR_EXCEPTION("Could not find suitable data node to host NBD disk")
+                            << TErrorAttribute("medium_index", nbdData.MediumIndex)
+                            << TErrorAttribute("size", nbdData.Size);
+                    }
+
+                    const auto& [channel, sessionId] = *response;
+                    return PrepareNbdRootVolume(
+                        tag,
+                        TPrepareNbdRootVolumeOptions{
+                            .JobId = jobId,
+                            .Size = nbdData.Size,
+                            .MediumIndex = nbdData.MediumIndex,
+                            .Filesystem = nbdData.FsType,
+                            .ExportId = nbdData.ExportId,
+                            .DataNodeChannel = channel,
+                            .SessionId = sessionId,
+                            .DataNodeNbdServiceRpcTimeout = nbdData.DataNodeNbdServiceRpcTimeout,
+                            .DataNodeNbdServiceMakeTimeout = nbdData.DataNodeNbdServiceMakeTimeout,
+                            .IsRoot = false,
+                        });
+                }));
+        }
+
+        return volumeFuture.Apply(BIND([] (const TOverlayData& overlayData) {
+            return overlayData.GetVolume();
+        }));
+    }
+
     TFuture<IVolumePtr> PrepareVolume(
         const std::vector<TArtifactKey>& artifactKeys,
         const TVolumePreparationOptions& options) override
     {
-        YT_VERIFY(!artifactKeys.empty());
+        const auto& userSandboxOptions = options.UserSandboxOptions;
+
+        YT_VERIFY(
+            !artifactKeys.empty() ||
+            userSandboxOptions.VirtualSandboxData.has_value() ||
+            userSandboxOptions.SandboxNbdRootVolumeData.has_value());
 
         auto tag = TGuid::Create();
-
-        const auto& userSandboxOptions = options.UserSandboxOptions;
 
         YT_LOG_DEBUG("Prepare volume (Tag: %v, ArtifactCount: %v, HasVirtualSandbox: %v, HasSandboxRootVolumeData: %v)",
             tag,
@@ -3283,49 +3363,62 @@ public:
         }
 
         if (userSandboxOptions.SandboxNbdRootVolumeData) {
-            auto future = PrepareNbdSession(*userSandboxOptions.SandboxNbdRootVolumeData).Apply(BIND(
-                [
-                    this,
-                    this_ = MakeStrong(this),
-                    tag = tag,
-                    jobId = options.JobId,
-                    data = *userSandboxOptions.SandboxNbdRootVolumeData
-                ] (const TErrorOr<std::optional<std::tuple<IChannelPtr, TSessionId>>>& rspOrError) {
-                    THROW_ERROR_EXCEPTION_IF_FAILED(rspOrError);
+            const auto& data = *userSandboxOptions.SandboxNbdRootVolumeData;
+            if (data.DynamicTable) {
+                overlayDataFutures.push_back(PrepareDynamicTableNbdRootVolume(
+                    tag,
+                    TPrepareDynamicTableNbdRootVolumeOptions{
+                        .JobId = options.JobId,
+                        .Size = data.Size,
+                        .Filesystem = data.FsType,
+                        .ExportId = data.ExportId,
+                        .DynamicTable = *data.DynamicTable,
+                    }));
+            } else {
+                auto future = PrepareNbdSession(data).Apply(BIND(
+                    [
+                        this,
+                        this_ = MakeStrong(this),
+                        tag = tag,
+                        jobId = options.JobId,
+                        data = data
+                    ] (const TErrorOr<std::optional<std::tuple<IChannelPtr, TSessionId>>>& rspOrError) {
+                        THROW_ERROR_EXCEPTION_IF_FAILED(rspOrError);
 
-                    const auto& response = rspOrError.Value();
-                    if (!response) {
-                        THROW_ERROR_EXCEPTION("Could not find suitable data node to host NBD disk")
-                            << TErrorAttribute("medium_index", data.MediumIndex)
-                            << TErrorAttribute("size", data.Size)
-                            << TErrorAttribute("fs_type", data.FsType);
-                    }
+                        const auto& response = rspOrError.Value();
+                        if (!response) {
+                            THROW_ERROR_EXCEPTION("Could not find suitable data node to host NBD disk")
+                                << TErrorAttribute("medium_index", data.MediumIndex)
+                                << TErrorAttribute("size", data.Size)
+                                << TErrorAttribute("fs_type", data.FsType);
+                        }
 
-                    const auto& [channel, sessionId] = *response;
+                        const auto& [channel, sessionId] = *response;
 
-                    YT_LOG_DEBUG("Prepared NBD session (SessionId: %v, MediumIndex: %v, Size: %v, FsType: %v, ExportId: %v)",
-                        sessionId,
-                        data.MediumIndex,
-                        data.Size,
-                        data.FsType,
-                        data.ExportId);
+                        YT_LOG_DEBUG("Prepared NBD session (SessionId: %v, MediumIndex: %v, Size: %v, FsType: %v, ExportId: %v)",
+                            sessionId,
+                            data.MediumIndex,
+                            data.Size,
+                            data.FsType,
+                            data.ExportId);
 
-                    return PrepareNbdRootVolume(
-                        tag,
-                        TPrepareNbdRootVolumeOptions{
-                            .JobId = jobId,
-                            .Size = data.Size,
-                            .MediumIndex = data.MediumIndex,
-                            .Filesystem = data.FsType,
-                            .ExportId = data.ExportId,
-                            .DataNodeChannel = channel,
-                            .SessionId = sessionId,
-                            .DataNodeNbdServiceRpcTimeout = data.DataNodeNbdServiceRpcTimeout,
-                            .DataNodeNbdServiceMakeTimeout = data.DataNodeNbdServiceMakeTimeout,
-                        });
-            }));
+                        return PrepareNbdRootVolume(
+                            tag,
+                            TPrepareNbdRootVolumeOptions{
+                                .JobId = jobId,
+                                .Size = data.Size,
+                                .MediumIndex = data.MediumIndex,
+                                .Filesystem = data.FsType,
+                                .ExportId = data.ExportId,
+                                .DataNodeChannel = channel,
+                                .SessionId = sessionId,
+                                .DataNodeNbdServiceRpcTimeout = data.DataNodeNbdServiceRpcTimeout,
+                                .DataNodeNbdServiceMakeTimeout = data.DataNodeNbdServiceMakeTimeout,
+                            });
+                    }));
 
-            overlayDataFutures.push_back(std::move(future));
+                overlayDataFutures.push_back(std::move(future));
+            }
         }
 
         // ToDo(psushin): choose proper invoker.
@@ -3550,6 +3643,76 @@ private:
         return future;
     }
 
+    TFuture<void> PrepareDynamicTableNbdRootExport(
+        TGuid tag,
+        TTagSet tagSet,
+        const TPrepareDynamicTableNbdRootVolumeOptions& options)
+    {
+        auto future = VoidFuture;
+        try {
+            const auto& dynamicTable = options.DynamicTable;
+
+            YT_LOG_DEBUG("Preparing dynamic table NBD root export (Tag: %v, ExportId: %v, DeviceId: %v, TablePath: %v, DiskSize: %v, DiskFilesystem: %v)",
+                tag,
+                options.ExportId,
+                dynamicTable.DeviceId,
+                dynamicTable.TablePath,
+                options.Size,
+                options.Filesystem);
+
+            auto nbdServer = Bootstrap_->GetNbdServer();
+            if (!nbdServer) {
+                THROW_ERROR_EXCEPTION("NBD server is not present")
+                    << TErrorAttribute("export_id", options.ExportId);
+            }
+
+            auto config = New<TDynamicTableBlockDeviceConfig>();
+            config->Size = options.Size;
+            config->BlockSize = dynamicTable.BlockSize;
+            config->ReadBatchSize = dynamicTable.ReadBatchSize;
+            config->WriteBatchSize = dynamicTable.WriteBatchSize;
+            config->MaxCachedBlockCount = dynamicTable.MaxCachedBlockCount;
+            config->TablePath = dynamicTable.TablePath;
+
+            auto device = CreateDynamicTableBlockDevice(
+                dynamicTable.DeviceId,
+                std::move(config),
+                Bootstrap_->GetClient(),
+                nbdServer->GetLogger());
+
+            if (options.JobId) {
+                device->SubscribeShouldStopUsingDevice(MakeJobInterrupter(*options.JobId));
+            }
+
+            auto initializeFuture = device->Initialize();
+            nbdServer->RegisterDevice(options.ExportId, std::move(device));
+
+            future = initializeFuture.Apply(BIND([tag = tag, options = options, Logger = Logger] {
+                YT_LOG_DEBUG("Prepared dynamic table NBD root export (Tag: %v, ExportId: %v, DeviceId: %v, TablePath: %v, DiskSize: %v, DiskFilesystem: %v)",
+                    tag,
+                    options.ExportId,
+                    options.DynamicTable.DeviceId,
+                    options.DynamicTable.TablePath,
+                    options.Size,
+                    options.Filesystem);
+            })).ToUncancelable();
+        } catch (const std::exception& ex) {
+            TVolumeProfilerCounters::Get()->GetCounter(tagSet, "/create_errors").Increment(1);
+
+            auto error = TError(ex);
+            YT_LOG_ERROR(error, "Failed to prepare dynamic table NBD root export (Tag: %v, ExportId: %v, DeviceId: %v, TablePath: %v, DiskSize: %v, DiskFilesystem: %v)",
+                tag,
+                options.ExportId,
+                options.DynamicTable.DeviceId,
+                options.DynamicTable.TablePath,
+                options.Size,
+                options.Filesystem);
+            future = MakeFuture<void>(error);
+        }
+
+        return future;
+    }
+
     //! Download and extract tar archive (tar layer).
     TFuture<TOverlayData> PrepareLayer(
         TGuid tag,
@@ -3686,7 +3849,7 @@ private:
                     .ExportId = options.ExportId,
                     .Filesystem = ToString(options.Filesystem),
                     .IsReadOnly = false,
-                    .IsRoot = true,
+                    .IsRoot = options.IsRoot,
                 }))
             .AsyncVia(GetCurrentInvoker()))
             .Apply(BIND(
@@ -3710,6 +3873,69 @@ private:
                     }
 
                     YT_LOG_DEBUG("Prepared NBD root volume (Tag: %v, ExportId: %v)",
+                        tag,
+                        nbdExportId);
+
+                    return errorOrVolume.Value();
+            })
+            .AsyncVia(GetCurrentInvoker()))
+            // This uncancelable future ensures that TOverlayData object owning the volume will be created
+            // and protects from Porto volume leak.
+            .ToUncancelable()
+            .As<TOverlayData>();
+    }
+
+    //! Create dynamic table NBD root export (device) prior to creating NBD root volume.
+    TFuture<TOverlayData> PrepareDynamicTableNbdRootVolume(
+        TGuid tag,
+        const TPrepareDynamicTableNbdRootVolumeOptions& options)
+    {
+        YT_LOG_DEBUG("Prepare dynamic table NBD root volume (Tag: %v, ExportId: %v, DeviceId: %v, TablePath: %v, VolumeSize: %v, VolumeFilesystem: %v)",
+            tag,
+            options.ExportId,
+            options.DynamicTable.DeviceId,
+            options.DynamicTable.TablePath,
+            options.Size,
+            options.Filesystem);
+
+        auto tagSet = NProfiling::TTagSet({{"type", "nbd"}});
+        TVolumeProfilerCounters::Get()->GetCounter(tagSet, "/created").Increment(1);
+        TEventTimerGuard volumeCreateTimeGuard(TVolumeProfilerCounters::Get()->GetTimer(tagSet, "/create_time"));
+
+        return PrepareDynamicTableNbdRootExport(tag, tagSet, options)
+            .Apply(BIND(
+                &TPortoVolumeManager::CreateNbdVolume,
+                MakeStrong(this),
+                tag,
+                Passed(std::move(tagSet)),
+                Passed(std::move(volumeCreateTimeGuard)),
+                Passed(TCreateNbdVolumeOptions{
+                    .ExportId = options.ExportId,
+                    .Filesystem = ToString(options.Filesystem),
+                    .IsReadOnly = false,
+                    .IsRoot = options.IsRoot,
+                }))
+            .AsyncVia(GetCurrentInvoker()))
+            .Apply(BIND(
+                [
+                    this,
+                    this_ = MakeStrong(this),
+                    tag = tag,
+                    nbdExportId = options.ExportId
+                ] (const TErrorOr<TNbdVolumePtr>& errorOrVolume) {
+                    if (!errorOrVolume.IsOK()) {
+                        if (auto nbdServer = Bootstrap_->GetNbdServer()) {
+                            nbdServer->TryUnregisterDevice(nbdExportId);
+                        }
+
+                        YT_LOG_ERROR(errorOrVolume, "Failed to prepare dynamic table NBD root volume (Tag: %v, ExportId: %v)",
+                            tag,
+                            nbdExportId);
+
+                        THROW_ERROR(errorOrVolume);
+                    }
+
+                    YT_LOG_DEBUG("Prepared dynamic table NBD root volume (Tag: %v, ExportId: %v)",
                         tag,
                         nbdExportId);
 

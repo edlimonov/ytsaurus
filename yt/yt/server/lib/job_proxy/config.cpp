@@ -308,6 +308,9 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
     registrar.Parameter("binds", &TThis::Binds)
         .Default();
 
+    registrar.Parameter("path_mounted_nbd_binds", &TThis::PathMountedNbdBinds)
+        .Default();
+
     registrar.Parameter("gpu_indexes", &TThis::GpuIndexes)
         .Default();
 

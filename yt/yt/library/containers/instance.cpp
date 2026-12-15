@@ -313,6 +313,11 @@ public:
         Spec_.RootFS = rootFS;
     }
 
+    void SetBinds(std::vector<TBind> binds) override
+    {
+        Spec_.Binds = std::move(binds);
+    }
+
     void SetCpuWeight(double cpuWeight) override
     {
         Spec_.CpuWeight = cpuWeight;

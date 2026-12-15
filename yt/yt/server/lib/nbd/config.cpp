@@ -45,6 +45,9 @@ void TDynamicTableBlockDeviceConfig::Register(TRegistrar registrar)
         .Default(16).GreaterThan(0);
     registrar.Parameter("write_batch_size", &TThis::WriteBatchSize)
         .Default(16).GreaterThan(0);
+    registrar.Parameter("max_cached_block_count", &TThis::MaxCachedBlockCount)
+        // 4 MiB of payload for the conventional 4 KiB block size.
+        .Default(1024).GreaterThan(0);
     registrar.Parameter("table_path", &TThis::TablePath);
 }
 

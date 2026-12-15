@@ -197,6 +197,19 @@ void TChownChmodTool::operator()(TChownChmodConfigPtr config) const
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TChownRecursivelyTool::operator()(TChownRecursivelyConfigPtr config) const
+{
+    SafeSetUid(0);
+
+    auto userId = ToString(config->UserId);
+    execl("/bin/chown", "/bin/chown", "-hR", userId.c_str(), config->Path.c_str(), (void*)nullptr);
+
+    THROW_ERROR_EXCEPTION("Failed to change ownership of %Qv: execl failed", config->Path)
+        << TError::FromSystem();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 std::vector<i64> TGetDirectorySizesAsRootTool::operator()(const TGetDirectorySizesAsRootConfigPtr& config) const
 {
     TrySetUid(0);
@@ -295,6 +308,16 @@ void TChownChmodConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("permissions", &TThis::Permissions)
         .Default();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TChownRecursivelyConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("path", &TThis::Path)
+        .NonEmpty();
+    registrar.Parameter("user_id", &TThis::UserId)
+        .GreaterThanOrEqual(0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

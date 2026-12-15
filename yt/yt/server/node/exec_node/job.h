@@ -393,6 +393,7 @@ private:
     std::optional<TVirtualSandboxData> VirtualSandboxData_;
 
     std::optional<TSandboxNbdRootVolumeData> SandboxNbdRootVolumeData_;
+    std::vector<TPathMountedNbdVolumeData> PathMountedNbdVolumes_;
 
     //! NBD export ids used by the job.
     THashSet<TString> NbdExportIds_;
@@ -402,6 +403,7 @@ private:
 
     IVolumePtr RootVolume_;
     IVolumePtr GpuCheckVolume_;
+    std::vector<IVolumePtr> PathMountedVolumes_;
 
     bool IsGpuRequested_;
 
@@ -567,6 +569,7 @@ private:
     void InitializeArtifacts();
 
     void InitializeSandboxNbdRootVolumeData();
+    void InitializePathMountedNbdVolumes();
 
     THashSet<TString> InitializeNbdExportIds();
 
