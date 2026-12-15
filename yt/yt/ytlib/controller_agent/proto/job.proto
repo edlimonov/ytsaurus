@@ -185,6 +185,16 @@ message TSidecarJobSpec
 }
 
 // Specification for starting user code during a job.
+message TPathMountedNbdVolume
+{
+    required string volume_id = 1;
+    required int64 disk_space = 2;
+    optional NYT.NScheduler.NProto.TNbdDisk.TDynamicTableNbdDisk dynamic_table = 3;
+    required string mount_path = 4;
+    optional int32 medium_index = 5;
+    optional NYT.NScheduler.NProto.TNbdDisk data_node_nbd_disk = 6;
+}
+
 message TUserJobSpec
 {
     // Additional files (tables) to be placed into the sandbox.
@@ -258,6 +268,7 @@ message TUserJobSpec
     optional int64 inode_limit = 32;
 
     optional NYT.NScheduler.NProto.TDiskRequest disk_request = 51;
+    repeated TPathMountedNbdVolume nbd_volumes = 10000;
 
     // Number of requested ports.
     required int32 port_count = 35;

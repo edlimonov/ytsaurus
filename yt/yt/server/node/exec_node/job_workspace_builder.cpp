@@ -86,6 +86,8 @@ constexpr const char* TJobWorkspaceBuilder::GetStepName()
         return "DoPrepareGpuCheckVolume";
     } else if (Step == &TJobWorkspaceBuilder::DoPrepareSandboxDirectories) {
         return "DoPrepareSandboxDirectories";
+    } else if (Step == &TJobWorkspaceBuilder::DoPreparePathMountedNbdVolumes) {
+        return "DoPreparePathMountedNbdVolumes";
     } else if (Step == &TJobWorkspaceBuilder::DoRunSetupCommand) {
         return "DoRunSetupCommand";
     } else if (Step == &TJobWorkspaceBuilder::DoRunCustomPreparations) {
@@ -233,6 +235,33 @@ void TJobWorkspaceBuilder::PrepareArtifactBinds()
     YT_LOG_INFO("Permissions for artifacts set");
 }
 
+TFuture<void> TJobWorkspaceBuilder::DoPreparePathMountedNbdVolumes()
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+    ValidateJobPhase(EJobPhase::PreparingSandboxDirectories);
+
+    std::vector<TFuture<IVolumePtr>> futures;
+    futures.reserve(Context_.PathMountedNbdVolumes.size());
+    for (const auto& data : Context_.PathMountedNbdVolumes) {
+        futures.push_back(Context_.Slot->PreparePathMountedNbdVolume(data, Context_.Job->GetId()));
+    }
+
+    return AllSet(std::move(futures))
+        .Apply(BIND([this, this_ = MakeStrong(this)] (const std::vector<TErrorOr<IVolumePtr>>& results) {
+            int firstFailedIndex = -1;
+            for (int index = 0; index < std::ssize(results); ++index) {
+                if (results[index].IsOK()) {
+                    ResultHolder_.PathMountedVolumes.push_back(results[index].Value());
+                } else if (firstFailedIndex < 0) {
+                    firstFailedIndex = index;
+                }
+            }
+            if (firstFailedIndex >= 0) {
+                THROW_ERROR(results[firstFailedIndex]);
+            }
+        }).AsyncVia(Invoker_));
+}
+
 void TJobWorkspaceBuilder::SetNowTime(std::optional<TInstant>& timeField)
 {
     timeField = TInstant::Now();
@@ -247,6 +276,7 @@ TFuture<TJobWorkspaceBuildingResult> TJobWorkspaceBuilder::Run()
         .Run()
         .Apply(MakeStep<&TJobWorkspaceBuilder::DoPrepareGpuCheckVolume>())
         .Apply(MakeStep<&TJobWorkspaceBuilder::DoPrepareSandboxDirectories>())
+        .Apply(MakeStep<&TJobWorkspaceBuilder::DoPreparePathMountedNbdVolumes>())
         .Apply(MakeStep<&TJobWorkspaceBuilder::DoRunSetupCommand>())
         .Apply(MakeStep<&TJobWorkspaceBuilder::DoRunCustomPreparations>())
         .Apply(MakeStep<&TJobWorkspaceBuilder::DoRunGpuCheckCommand>())
@@ -438,6 +468,7 @@ private:
 
         const auto& slot = Context_.Slot;
         const auto& layerArtifactKeys = Context_.RootVolumeLayerArtifactKeys;
+        const auto hasSandboxNbdRootVolumeData = Context_.UserSandboxOptions.SandboxNbdRootVolumeData.has_value();
 
         if (Context_.DockerImage && layerArtifactKeys.empty()) {
             return MakeFuture(TError(
@@ -445,12 +476,13 @@ private:
                 "External docker image is not supported in Porto job environment"));
         }
 
-        if (!layerArtifactKeys.empty()) {
+        if (!layerArtifactKeys.empty() || hasSandboxNbdRootVolumeData) {
             SetNowTime(TimePoints_.PrepareRootVolumeStartTime);
 
-            YT_LOG_INFO("Preparing root volume (LayerCount: %v, HasVirtualSandbox: %v)",
+            YT_LOG_INFO("Preparing root volume (LayerCount: %v, HasVirtualSandbox: %v, HasSandboxNbdRootVolumeData: %v)",
                 layerArtifactKeys.size(),
-                Context_.UserSandboxOptions.VirtualSandboxData.has_value());
+                Context_.UserSandboxOptions.VirtualSandboxData.has_value(),
+                hasSandboxNbdRootVolumeData);
 
             for (const auto& layer : layerArtifactKeys) {
                 i64 layerSize = layer.GetCompressedDataSize();

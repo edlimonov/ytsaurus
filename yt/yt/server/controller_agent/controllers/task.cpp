@@ -804,7 +804,7 @@ std::expected<NScheduler::TJobResourcesWithQuota, EScheduleFailReason> TTask::Tr
     auto userJobSpec = GetUserJobSpec();
     if (userJobSpec && userJobSpec->DiskRequest) {
         auto diskQuota = CreateDiskQuota(userJobSpec->DiskRequest, TaskHost_->GetMediumDirectory());
-        // Do not set needed resources in case of NBD disk since we do not need these resources on exe nodes.
+        // Do not set needed resources in case of NBD disk since we do not need these resources on exec nodes.
         if (!userJobSpec->DiskRequest->NbdDisk) {
             neededResources.DiskQuota() = diskQuota;
         }
@@ -2209,7 +2209,7 @@ TJobResourcesWithQuota TTask::GetMinNeededResources() const
     }
     auto resultWithQuota = TJobResourcesWithQuota(result);
     if (auto userJobSpec = GetUserJobSpec()) {
-        // Do not set needed resources in case of NBD disk since we do not need these resources on exe nodes.
+        // Do not set needed resources in case of NBD disk since we do not need these resources on exec nodes.
         if (userJobSpec->DiskRequest && !userJobSpec->DiskRequest->NbdDisk) {
             resultWithQuota.DiskQuota() = CreateDiskQuota(userJobSpec->DiskRequest, TaskHost_->GetMediumDirectory());
         }

@@ -182,6 +182,36 @@ TString MakeNbdExportId(TJobId jobId, int nbdExportIndex)
     return ToString(nbdExportId);
 }
 
+std::optional<TString> FindUserJobEnvironmentVariable(
+    const NControllerAgent::NProto::TUserJobSpec& userJobSpec,
+    TStringBuf key)
+{
+    auto prefix = Format("%v=", key);
+    for (const auto& variable : userJobSpec.environment()) {
+        if (variable.StartsWith(prefix)) {
+            return variable.substr(prefix.length());
+        }
+    }
+
+    return std::nullopt;
+}
+
+TString MakeDynamicTableNbdDeviceId(
+    const NControllerAgent::NProto::TJobSpecExt& jobSpecExt,
+    const NControllerAgent::NProto::TUserJobSpec& userJobSpec)
+{
+    if (!jobSpecExt.has_task_name()) {
+        THROW_ERROR_EXCEPTION("Cannot create dynamic table NBD device id: task name is missing");
+    }
+
+    auto jobCookie = FindUserJobEnvironmentVariable(userJobSpec, "YT_JOB_COOKIE");
+    if (!jobCookie) {
+        THROW_ERROR_EXCEPTION("Cannot create dynamic table NBD device id: job cookie is missing");
+    }
+
+    return Format("%v/%v", jobSpecExt.task_name(), *jobCookie);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 static const TString GpuUtilizationGpuSensorName = "gpu/utilization_gpu";
@@ -2383,6 +2413,7 @@ void TJob::RunWithWorkspaceBuilder()
 
         .Artifacts = Artifacts_,
         .Binds = binds,
+        .PathMountedNbdVolumes = PathMountedNbdVolumes_,
         .RootVolumeLayerArtifactKeys = RootVolumeLayerArtifactKeys_,
         .GpuCheckVolumeLayerArtifactKeys = GpuCheckVolumeLayerArtifactKeys_,
         .SetupCommands = GetSetupCommands(),
@@ -2455,6 +2486,7 @@ void TJob::OnWorkspacePreparationFinished(const TErrorOr<TJobWorkspaceBuildingRe
             TmpfsPaths_ = result.TmpfsPaths;
             RootVolume_ = result.RootVolume;
             GpuCheckVolume_ = result.GpuCheckVolume;
+            PathMountedVolumes_ = std::move(result.PathMountedVolumes);
             // Workspace builder may add or replace docker image.
             DockerImage_ = result.DockerImage;
             DockerImageId_ = result.DockerImageId;
@@ -2827,6 +2859,10 @@ void TJob::Cleanup()
         }
     };
 
+    for (auto& volume : PathMountedVolumes_) {
+        removeVolume(volume);
+    }
+    PathMountedVolumes_.clear();
     removeVolume(RootVolume_);
     removeVolume(GpuCheckVolume_);
 
@@ -3131,6 +3167,14 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
                 proxyInternalConfig->Binds.push_back(std::move(bind));
             }
         }
+    }
+
+    for (int index = 0; index < std::ssize(PathMountedVolumes_); ++index) {
+        auto bind = New<NJobProxy::TBindConfig>();
+        bind->ExternalPath = PathMountedVolumes_[index]->GetPath();
+        bind->InternalPath = PathMountedNbdVolumes_[index].MountPath;
+        bind->ReadOnly = false;
+        proxyInternalConfig->PathMountedNbdBinds.push_back(std::move(bind));
     }
 
     const auto& proxyConfig = Bootstrap_->GetConfig()->ExecNode->JobProxy;
@@ -3451,15 +3495,30 @@ void TJob::InitializeSandboxNbdRootVolumeData()
         return;
     }
 
-    YT_VERIFY(UserJobSpec_->disk_request().has_disk_space());
-    YT_VERIFY(UserJobSpec_->disk_request().has_medium_index());
+    const auto& diskRequest = UserJobSpec_->disk_request();
+    const auto& nbdDisk = diskRequest.nbd_disk();
+
+    YT_VERIFY(diskRequest.has_disk_space());
 
     SandboxNbdRootVolumeData_ = TSandboxNbdRootVolumeData{
-        .Size = UserJobSpec_->disk_request().disk_space(),
-        .MediumIndex = UserJobSpec_->disk_request().medium_index(),
+        .Size = diskRequest.disk_space(),
     };
 
-    const auto& nbdDisk = UserJobSpec_->disk_request().nbd_disk();
+    if (nbdDisk.has_dynamic_table_nbd_disk()) {
+        const auto& dynamicTable = nbdDisk.dynamic_table_nbd_disk();
+        SandboxNbdRootVolumeData_->DynamicTable = TDynamicTableNbdRootVolumeData{
+            .DeviceId = MakeDynamicTableNbdDeviceId(JobSpecExt_, *UserJobSpec_),
+            .TablePath = dynamicTable.table_path(),
+            .BlockSize = dynamicTable.block_size(),
+            .MaxCachedBlockCount = dynamicTable.max_cached_block_count(),
+            .ReadBatchSize = dynamicTable.read_batch_size(),
+            .WriteBatchSize = dynamicTable.write_batch_size(),
+        };
+        return;
+    }
+
+    YT_VERIFY(diskRequest.has_medium_index());
+    SandboxNbdRootVolumeData_->MediumIndex = diskRequest.medium_index();
 
     if (nbdDisk.has_data_node_address()) {
         SandboxNbdRootVolumeData_->DataNodeAddress = nbdDisk.data_node_address();
@@ -3471,6 +3530,64 @@ void TJob::InitializeSandboxNbdRootVolumeData()
     SandboxNbdRootVolumeData_->DataNodeNbdServiceMakeTimeout = FromProto<TDuration>(nbdDisk.data_node_nbd_service_make_timeout());
     SandboxNbdRootVolumeData_->MinDataNodeCount = nbdDisk.min_data_node_count();
     SandboxNbdRootVolumeData_->MaxDataNodeCount = nbdDisk.max_data_node_count();
+}
+
+void TJob::InitializePathMountedNbdVolumes()
+{
+    if (!UserJobSpec_) {
+        return;
+    }
+
+    if (UserJobSpec_->nbd_volumes_size() > 0 &&
+        (!UserJobSpec_->has_disk_request() || UserJobSpec_->disk_request().has_nbd_disk()))
+    {
+        THROW_ERROR_EXCEPTION("Path-mounted NBD volumes require a local disk request");
+    }
+
+    for (const auto& protoVolume : UserJobSpec_->nbd_volumes()) {
+        if (protoVolume.has_dynamic_table() == protoVolume.has_data_node_nbd_disk()) {
+            THROW_ERROR_EXCEPTION("Path-mounted NBD volume must specify exactly one backing type")
+                << TErrorAttribute("volume_id", protoVolume.volume_id());
+        }
+
+        TPathMountedNbdVolumeData volume{
+            .VolumeId = protoVolume.volume_id(),
+            .MountPath = protoVolume.mount_path(),
+            .Size = protoVolume.disk_space(),
+        };
+        if (protoVolume.has_dynamic_table()) {
+            const auto& table = protoVolume.dynamic_table();
+            volume.DynamicTable = TDynamicTableNbdRootVolumeData{
+                .DeviceId = Format("%v/%v", MakeDynamicTableNbdDeviceId(JobSpecExt_, *UserJobSpec_), protoVolume.volume_id()),
+                .TablePath = table.table_path(),
+                .BlockSize = table.block_size(),
+                .MaxCachedBlockCount = table.max_cached_block_count(),
+                .ReadBatchSize = table.read_batch_size(),
+                .WriteBatchSize = table.write_batch_size(),
+            };
+        } else {
+            if (!protoVolume.has_medium_index()) {
+                THROW_ERROR_EXCEPTION("Data node NBD volume is missing medium index")
+                    << TErrorAttribute("volume_id", protoVolume.volume_id());
+            }
+            const auto& disk = protoVolume.data_node_nbd_disk();
+            volume.DataNode = TSandboxNbdRootVolumeData{
+                .Size = protoVolume.disk_space(),
+                .MediumIndex = protoVolume.medium_index(),
+                .FsType = ::NYT::NNbd::EFilesystemType::Ext4,
+                .DataNodeRpcTimeout = FromProto<TDuration>(disk.data_node_rpc_timeout()),
+                .DataNodeNbdServiceRpcTimeout = FromProto<TDuration>(disk.data_node_nbd_service_rpc_timeout()),
+                .DataNodeNbdServiceMakeTimeout = FromProto<TDuration>(disk.data_node_nbd_service_make_timeout()),
+                .MasterRpcTimeout = FromProto<TDuration>(disk.master_rpc_timeout()),
+                .MinDataNodeCount = disk.min_data_node_count(),
+                .MaxDataNodeCount = disk.max_data_node_count(),
+            };
+            if (disk.has_data_node_address()) {
+                volume.DataNode->DataNodeAddress = disk.data_node_address();
+            }
+        }
+        PathMountedNbdVolumes_.push_back(std::move(volume));
+    }
 }
 
 THashSet<TString> TJob::InitializeNbdExportIds()
@@ -3524,6 +3641,16 @@ THashSet<TString> TJob::InitializeNbdExportIds()
         ++nbdExportCount;
 
         SandboxNbdRootVolumeData_->ExportId = nbdExportId;
+    }
+
+    for (auto& volume : PathMountedNbdVolumes_) {
+        auto nbdExportId = MakeNbdExportId(Id_, nbdExportCount);
+        EmplaceOrCrash(nbdExportIds, nbdExportId);
+        ++nbdExportCount;
+        volume.ExportId = nbdExportId;
+        if (volume.DataNode) {
+            volume.DataNode->ExportId = nbdExportId;
+        }
     }
 
     return nbdExportIds;
@@ -3602,6 +3729,7 @@ void TJob::InitializeArtifacts()
     }
 
     InitializeSandboxNbdRootVolumeData();
+    InitializePathMountedNbdVolumes();
 
     NbdExportIds_ = InitializeNbdExportIds();
 

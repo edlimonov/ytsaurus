@@ -72,6 +72,7 @@ struct TDynamicTableBlockDeviceConfig
     i64 BlockSize;
     i64 ReadBatchSize;
     i64 WriteBatchSize;
+    i64 MaxCachedBlockCount;
     NYPath::TYPath TablePath;
 
     REGISTER_YSON_STRUCT(TDynamicTableBlockDeviceConfig);

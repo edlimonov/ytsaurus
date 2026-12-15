@@ -328,6 +328,23 @@ public:
             });
     }
 
+    TFuture<IVolumePtr> PreparePathMountedNbdVolume(
+        const TPathMountedNbdVolumeData& data,
+        TJobId jobId) override
+    {
+        YT_ASSERT_THREAD_AFFINITY(JobThread);
+        VerifyEnabled();
+        if (!VolumeManager_) {
+            return MakeFuture<IVolumePtr>(TError("Path-mounted NBD requires Porto volume manager"));
+        }
+        return RunPreparationAction(
+            /*actionName*/ "PreparePathMountedNbdVolume",
+            /*uncancelable*/ false,
+            [&] {
+                return VolumeManager_->PreparePathMountedNbdVolume(data, jobId);
+            });
+    }
+
     TFuture<IVolumePtr> PrepareGpuCheckVolume(
         const std::vector<TArtifactKey>& layers,
         const TVolumePreparationOptions& options) override

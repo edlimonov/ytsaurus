@@ -1494,6 +1494,7 @@ IUserJobEnvironmentPtr TJobProxy::CreateUserJobEnvironment(const TJobSpecEnviron
 
     TUserJobEnvironmentOptions environmentOptions {
         .RootFS = createRootFS(),
+        .Binds = {},
         .GpuIndexes = Config_->GpuIndexes,
         .HostName = Config_->HostName,
         .NetworkAddresses = Config_->NetworkAddresses,
@@ -1513,6 +1514,14 @@ IUserJobEnvironmentPtr TJobProxy::CreateUserJobEnvironment(const TJobSpecEnviron
         environmentOptions.Places.push_back(NFS::CombinePaths(Config_->SlotPath, "place"));
         // TODO(yuryalekseev): Remove this after tasklets move to using default place.
         environmentOptions.Places.push_back("***");
+    }
+
+    for (const auto& bind : Config_->PathMountedNbdBinds) {
+        environmentOptions.Binds.push_back(TBind{
+            .SourcePath = bind->ExternalPath,
+            .TargetPath = bind->InternalPath,
+            .ReadOnly = bind->ReadOnly,
+        });
     }
 
     if (options.EnableCoreDumps) {

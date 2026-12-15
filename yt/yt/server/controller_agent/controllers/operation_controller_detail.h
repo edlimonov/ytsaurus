@@ -720,7 +720,7 @@ protected:
     void ValidateIntermediateDataAccess(const std::string& user, NYTree::EPermission permission) const;
     void InitUpdatingTables();
     void PrepareInputTables();
-    bool HasDiskRequestsWithSpecifiedAccount() const;
+    bool HasDiskRequestsOrNbdVolumesWithSpecifiedAccount() const;
     void InitAccountResourceUsageLeases();
     void ValidateCollectiveOptions();
     void ValidateSecureVault();
@@ -1068,6 +1068,7 @@ protected:
 
     const NChunkPools::IPersistentChunkPoolInputPtr& GetSink();
 
+    void ValidateDynamicTableNbdDisks() const;
     void ValidateAccountPermission(const std::string& account, NYTree::EPermission permission) const;
 
     int GetYsonNestingLevelLimit() const;
@@ -1408,6 +1409,7 @@ private:
     void UpdateNeededResources();
 
     void IncreaseAccountResourceUsageLease(const std::optional<std::string>& account, const NScheduler::TDiskQuota& quota);
+    void UpdatePathMountedNbdAccountResourceUsageLeases(const TJobletPtr& joblet, bool increase);
 
     void UpdateAccountResourceUsageLeases();
 

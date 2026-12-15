@@ -467,6 +467,27 @@ public:
     {
         YT_LOG_INFO("Started preparing artifacts");
 
+        if (!Config_->PathMountedNbdBinds.empty() && JobEnvironmentType_ != EJobEnvironmentType::Porto) {
+            THROW_ERROR_EXCEPTION("Path-mounted NBD volumes require Porto user job environment");
+        }
+
+        for (const auto& bind : Config_->PathMountedNbdBinds) {
+            static constexpr TStringBuf SlotPrefix = "/slot/";
+            YT_VERIFY(bind->InternalPath.StartsWith(SlotPrefix));
+
+            auto targetPath = UserJobEnvironment_->HasRootFS() && Config_->EnableRootVolumeDiskQuota
+                ? CombinePaths(*Config_->RootPath, bind->InternalPath.substr(1))
+                : CombinePaths(Host_->GetPreparationPath(), bind->InternalPath.substr(SlotPrefix.size()));
+            RunTool<TCreateDirectoryAsRootTool>(targetPath);
+
+            if (UserId_) {
+                auto config = New<TChownRecursivelyConfig>();
+                config->Path = bind->ExternalPath;
+                config->UserId = *UserId_;
+                RunTool<TChownRecursivelyTool>(config);
+            }
+        }
+
         if (UserJobEnvironment_->HasRootFS() && Config_->EnableRootVolumeDiskQuota) {
             RunTool<TCreateDirectoryAsRootTool>(CombinePaths(
                 *Config_->RootPath,

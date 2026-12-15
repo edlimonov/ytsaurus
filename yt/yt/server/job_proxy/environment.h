@@ -108,6 +108,7 @@ struct TUserJobEnvironmentOptions
     std::optional<TString> CoreWatcherDirectory;
 
     std::optional<NContainers::TRootFS> RootFS;
+    std::vector<NContainers::TBind> Binds;
 
     std::vector<int> GpuIndexes;
 

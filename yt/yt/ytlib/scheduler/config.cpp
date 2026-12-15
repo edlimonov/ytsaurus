@@ -523,6 +523,25 @@ void FromProto(TTmpfsVolumeConfig* tmpfsVolumeConfig, const NControllerAgent::NP
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TDynamicTableNbdDiskConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("table_path", &TThis::TablePath);
+    registrar.Parameter("block_size", &TThis::BlockSize)
+        .GreaterThan(0);
+    registrar.Parameter("max_cached_block_count", &TThis::MaxCachedBlockCount)
+        // 4 MiB of payload for the conventional 4 KiB block size.
+        .Default(1024)
+        .GreaterThan(0);
+    registrar.Parameter("read_batch_size", &TThis::ReadBatchSize)
+        .Default(16)
+        .GreaterThan(0);
+    registrar.Parameter("write_batch_size", &TThis::WriteBatchSize)
+        .Default(16)
+        .GreaterThan(0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TNbdDiskConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("data_node_rpc_timeout", &TThis::DataNodeRpcTimeout)
@@ -541,6 +560,8 @@ void TNbdDiskConfig::Register(TRegistrar registrar)
     registrar.Parameter("max_data_node_count", &TThis::MaxDataNodeCount)
         .GreaterThanOrEqual(1)
         .Default(3);
+    registrar.Parameter("dynamic_table", &TThis::DynamicTable)
+        .Default();
 
     registrar.Postprocessor([&] (TNbdDiskConfig* config) {
         if (config->MinDataNodeCount > config->MaxDataNodeCount) {
@@ -566,16 +587,67 @@ void TDiskRequestConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Postprocessor([&] (TDiskRequestConfig* config) {
-        static constexpr i64 MaxNbdDiskSize = 60_GB;
-        if (config->NbdDisk && static_cast<i64>(MaxNbdDiskSize) < config->DiskSpace) {
+        static constexpr i64 MaxDataNodeNbdDiskSize = 60_GB;
+        static constexpr i64 MaxDynamicTableNbdDiskSize = 512_GB;
+        if (config->NbdDisk &&
+            config->DiskSpace > (config->NbdDisk->DynamicTable
+                ? MaxDynamicTableNbdDiskSize
+                : MaxDataNodeNbdDiskSize))
+        {
             THROW_ERROR_EXCEPTION("\"disk_space\" exceeds maximum limit for NBD disk.")
-                << TErrorAttribute("max_disk_space", MaxNbdDiskSize)
+                << TErrorAttribute("max_disk_space", config->NbdDisk->DynamicTable
+                    ? MaxDynamicTableNbdDiskSize
+                    : MaxDataNodeNbdDiskSize)
                 << TErrorAttribute("disk_space", config->DiskSpace);
+        }
+        if (config->NbdDisk && config->NbdDisk->DynamicTable && config->Account) {
+            THROW_ERROR_EXCEPTION(
+                "\"account\" cannot be specified for dynamic table NBD disk; "
+                "storage account is determined by the backing table");
         }
         if (config->Account && !config->MediumName) {
             THROW_ERROR_EXCEPTION("\"medium_name\" is required in disk request if account is specified");
         }
     });
+}
+
+void TNbdVolumeConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("disk_space", &TThis::DiskSpace)
+        .GreaterThan(0)
+        .LessThanOrEqual(512_GB);
+    registrar.Parameter("medium_name", &TThis::MediumName)
+        .NonEmpty()
+        .Default();
+    registrar.Parameter("account", &TThis::Account)
+        .NonEmpty()
+        .Default();
+    registrar.Parameter("nbd_disk", &TThis::NbdDisk);
+    registrar.Postprocessor([&] (TNbdVolumeConfig* config) {
+        if (config->NbdDisk->DynamicTable) {
+            if (config->MediumName || config->Account || config->NbdDisk->DataNodeAddress) {
+                THROW_ERROR_EXCEPTION("Dynamic table NBD volumes cannot specify data node settings");
+            }
+        } else {
+            if (!config->MediumName) {
+                THROW_ERROR_EXCEPTION("Data node NBD volumes require medium_name");
+            }
+            static constexpr i64 MaxDataNodeNbdDiskSize = 60_GB;
+            if (config->DiskSpace > MaxDataNodeNbdDiskSize) {
+                THROW_ERROR_EXCEPTION("Data node NBD volume exceeds maximum disk space")
+                    << TErrorAttribute("max_disk_space", MaxDataNodeNbdDiskSize)
+                    << TErrorAttribute("disk_space", config->DiskSpace);
+            }
+        }
+    });
+}
+
+void TNbdVolumeMountConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("volume_id", &TThis::VolumeId)
+        .NonEmpty();
+    registrar.Parameter("mount_path", &TThis::MountPath)
+        .NonEmpty();
 }
 
 void ToProto(
@@ -601,6 +673,15 @@ void ToProto(
         nbd_disk->set_max_data_node_count(diskRequestConfig.NbdDisk->MaxDataNodeCount);
         nbd_disk->set_data_node_nbd_service_rpc_timeout(ToProto(diskRequestConfig.NbdDisk->DataNodeNbdServiceRpcTimeout));
         nbd_disk->set_data_node_nbd_service_make_timeout(ToProto(diskRequestConfig.NbdDisk->DataNodeNbdServiceMakeTimeout));
+        if (diskRequestConfig.NbdDisk->DynamicTable) {
+            const auto& dynamicTable = diskRequestConfig.NbdDisk->DynamicTable;
+            auto* protoDynamicTable = nbd_disk->mutable_dynamic_table_nbd_disk();
+            protoDynamicTable->set_table_path(dynamicTable->TablePath);
+            protoDynamicTable->set_block_size(dynamicTable->BlockSize);
+            protoDynamicTable->set_max_cached_block_count(dynamicTable->MaxCachedBlockCount);
+            protoDynamicTable->set_read_batch_size(dynamicTable->ReadBatchSize);
+            protoDynamicTable->set_write_batch_size(dynamicTable->WriteBatchSize);
+        }
     }
 }
 
@@ -1305,6 +1386,10 @@ void TUserJobSpec::Register(TRegistrar registrar)
         .GreaterThanOrEqual(0);
     registrar.Parameter("disk_request", &TThis::DiskRequest)
         .Default();
+    registrar.Parameter("nbd_volumes", &TThis::NbdVolumes)
+        .Default();
+    registrar.Parameter("nbd_mounts", &TThis::NbdMounts)
+        .Default();
     registrar.Parameter("copy_files", &TThis::CopyFiles)
         .Default(false);
     registrar.Parameter("deterministic", &TThis::Deterministic)
@@ -1483,6 +1568,71 @@ void TUserJobSpec::Register(TRegistrar registrar)
             spec->DiskRequest->InodeCount = spec->InodeLimit;
             spec->DiskSpaceLimit = std::nullopt;
             spec->InodeLimit = std::nullopt;
+        }
+
+        if (!spec->NbdVolumes.empty() || !spec->NbdMounts.empty()) {
+            if (!spec->DiskRequest || spec->DiskRequest->NbdDisk) {
+                THROW_ERROR_EXCEPTION("Path-mounted NBD volumes require a local disk_request without nbd_disk");
+            }
+            if (spec->NbdVolumes.size() != spec->NbdMounts.size()) {
+                THROW_ERROR_EXCEPTION("Each NBD volume must have exactly one mount");
+            }
+
+            THashSet<TString> volumeIds;
+            std::vector<TString> mountPaths;
+            for (const auto& mount : spec->NbdMounts) {
+                if (!spec->NbdVolumes.contains(mount->VolumeId) || !volumeIds.insert(mount->VolumeId).second) {
+                    THROW_ERROR_EXCEPTION("Unknown or duplicate NBD volume mount")
+                        << TErrorAttribute("volume_id", mount->VolumeId);
+                }
+                static constexpr TStringBuf SandboxPrefix = "/slot/sandbox/";
+                if (!mount->MountPath.StartsWith(SandboxPrefix)) {
+                    THROW_ERROR_EXCEPTION("NBD mount path must be a directory inside /slot/sandbox")
+                        << TErrorAttribute("mount_path", mount->MountPath);
+                }
+
+                auto relativePath = TStringBuf(mount->MountPath).substr(SandboxPrefix.size());
+                if (relativePath.empty()) {
+                    THROW_ERROR_EXCEPTION("NBD mount path must name a directory inside /slot/sandbox")
+                        << TErrorAttribute("mount_path", mount->MountPath);
+                }
+                for (auto remaining = relativePath; !remaining.empty();) {
+                    auto separator = remaining.find('/');
+                    auto component = remaining.substr(0, separator);
+                    if (component.empty() || component == "." || component == "..") {
+                        THROW_ERROR_EXCEPTION("NBD mount path must be canonical")
+                            << TErrorAttribute("mount_path", mount->MountPath);
+                    }
+                    remaining = separator == TStringBuf::npos
+                        ? TStringBuf()
+                        : remaining.substr(separator + 1);
+                    if (separator != TStringBuf::npos && remaining.empty()) {
+                        THROW_ERROR_EXCEPTION("NBD mount path must be canonical")
+                            << TErrorAttribute("mount_path", mount->MountPath);
+                    }
+                }
+
+                auto nbdPath = TFsPath(relativePath);
+                for (const auto& tmpfsVolume : spec->TmpfsVolumes) {
+                    auto tmpfsPath = TFsPath(tmpfsVolume->Path);
+                    if (nbdPath == tmpfsPath || nbdPath.IsSubpathOf(tmpfsPath) || tmpfsPath.IsSubpathOf(nbdPath)) {
+                        THROW_ERROR_EXCEPTION("NBD and tmpfs mount paths must not overlap")
+                            << TErrorAttribute("nbd_mount_path", mount->MountPath)
+                            << TErrorAttribute("tmpfs_path", tmpfsVolume->Path);
+                    }
+                }
+                for (const auto& otherPath : mountPaths) {
+                    if (mount->MountPath == otherPath ||
+                        mount->MountPath.StartsWith(otherPath + "/") ||
+                        otherPath.StartsWith(mount->MountPath + "/"))
+                    {
+                        THROW_ERROR_EXCEPTION("NBD mount paths must not overlap")
+                            << TErrorAttribute("mount_path", mount->MountPath)
+                            << TErrorAttribute("other_path", otherPath);
+                    }
+                }
+                mountPaths.push_back(mount->MountPath);
+            }
         }
 
         if (spec->Profilers) {

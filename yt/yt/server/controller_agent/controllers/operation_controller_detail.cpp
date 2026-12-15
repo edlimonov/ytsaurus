@@ -552,7 +552,7 @@ void TOperationControllerBase::InitializeInputTransactions()
         std::move(clusterResolver),
         OperationId_,
         filesAndTables,
-        HasDiskRequestsWithSpecifiedAccount() || TLayerJobExperiment::IsEnabled(Spec_, GetUserJobSpecs()),
+        HasDiskRequestsOrNbdVolumesWithSpecifiedAccount() || TLayerJobExperiment::IsEnabled(Spec_, GetUserJobSpecs()),
         GetInputTransactionParentId(),
         AuthenticatedUser_,
         Config_,
@@ -821,6 +821,111 @@ const IPersistentChunkPoolInputPtr& TOperationControllerBase::GetSink()
     return Sink_;
 }
 
+void TOperationControllerBase::ValidateDynamicTableNbdDisks() const
+{
+    static const std::vector<std::string> RequiredColumns = {
+        "device_id",
+        "block_id",
+        "block_payload",
+    };
+    static const TTableSchema ExpectedSchema({
+        TColumnSchema("device_id", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("block_id", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("block_payload", EValueType::String),
+    }, /*strict*/ true, /*uniqueKeys*/ true);
+
+    THashSet<TYPath> validatedTablePaths;
+    for (const auto& userJobSpec : GetUserJobSpecs()) {
+        if (userJobSpec->DiskRequest &&
+            userJobSpec->DiskRequest->NbdDisk &&
+            userJobSpec->DiskRequest->NbdDisk->DynamicTable)
+        {
+            validatedTablePaths.insert(userJobSpec->DiskRequest->NbdDisk->DynamicTable->TablePath);
+        }
+        for (const auto& [_, volume] : userJobSpec->NbdVolumes) {
+            if (volume->NbdDisk->DynamicTable) {
+                validatedTablePaths.insert(volume->NbdDisk->DynamicTable->TablePath);
+            }
+        }
+    }
+
+    for (const auto& tablePath : validatedTablePaths) {
+        try {
+            TCheckPermissionOptions readPermissionOptions{
+                .Columns = RequiredColumns,
+            };
+            auto readPermissionResult = WaitFor(Host_->GetClient()->CheckPermission(
+                AuthenticatedUser_,
+                tablePath,
+                EPermission::Read,
+                readPermissionOptions))
+                .ValueOrThrow();
+            THROW_ERROR_EXCEPTION_IF_FAILED(
+                readPermissionResult.ToError(AuthenticatedUser_, EPermission::Read),
+                "Failed to validate read permission for NBD backing dynamic table");
+            if (!readPermissionResult.Columns || readPermissionResult.Columns->size() != RequiredColumns.size()) {
+                THROW_ERROR_EXCEPTION("Invalid read permission check response for NBD backing dynamic table columns")
+                    << TErrorAttribute("expected_columns", RequiredColumns)
+                    << TErrorAttribute(
+                        "actual_column_count",
+                        readPermissionResult.Columns ? readPermissionResult.Columns->size() : 0);
+            }
+            for (int index = 0; index < std::ssize(RequiredColumns); ++index) {
+                THROW_ERROR_EXCEPTION_IF_FAILED(
+                    (*readPermissionResult.Columns)[index].ToError(
+                        AuthenticatedUser_,
+                        EPermission::Read,
+                        RequiredColumns[index]),
+                    "Failed to validate read permission for NBD backing dynamic table column %Qv",
+                    RequiredColumns[index]);
+            }
+
+            auto writePermissionResult = WaitFor(Host_->GetClient()->CheckPermission(
+                AuthenticatedUser_,
+                tablePath,
+                EPermission::Write))
+                .ValueOrThrow();
+            THROW_ERROR_EXCEPTION_IF_FAILED(
+                writePermissionResult.ToError(AuthenticatedUser_, EPermission::Write),
+                "Failed to validate write permission for NBD backing dynamic table");
+
+            TGetNodeOptions options{
+                .Attributes = {"type", "dynamic", "tablet_state", "schema"},
+            };
+            auto tableNode = ConvertTo<INodePtr>(WaitFor(Client_->GetNode(tablePath, options))
+                .ValueOrThrow());
+            const auto& attributes = tableNode->Attributes();
+
+            auto objectType = attributes.Get<EObjectType>("type");
+            if (objectType != EObjectType::Table) {
+                THROW_ERROR_EXCEPTION("NBD backing path must point to a table")
+                    << TErrorAttribute("object_type", objectType);
+            }
+
+            if (!attributes.Get<bool>("dynamic")) {
+                THROW_ERROR_EXCEPTION("NBD backing table must be dynamic");
+            }
+
+            auto tabletState = attributes.Get<ETabletState>("tablet_state");
+            if (tabletState != ETabletState::Mounted) {
+                THROW_ERROR_EXCEPTION("NBD backing dynamic table must be mounted")
+                    << TErrorAttribute("tablet_state", tabletState);
+            }
+
+            auto actualSchema = attributes.Get<TTableSchemaPtr>("schema");
+            if (*actualSchema != ExpectedSchema) {
+                THROW_ERROR_EXCEPTION("NBD backing dynamic table has an invalid schema")
+                    << TErrorAttribute("expected_schema", ExpectedSchema)
+                    << TErrorAttribute("actual_schema", actualSchema);
+            }
+        } catch (const std::exception& ex) {
+            THROW_ERROR_EXCEPTION("Failed to validate NBD backing dynamic table")
+                << TErrorAttribute("table_path", tablePath)
+                << ex;
+        }
+    }
+}
+
 void TOperationControllerBase::ValidateAccountPermission(const std::string& account, EPermission permission) const
 {
     auto user = AuthenticatedUser_;
@@ -932,6 +1037,7 @@ void TOperationControllerBase::InitializeStructures()
             OutputTables_.size());
     }
 
+    ValidateDynamicTableNbdDisks();
     InitAccountResourceUsageLeases();
 
     DoInitialize();
@@ -3101,6 +3207,7 @@ void TOperationControllerBase::OnJobStarted(const TJobletPtr& joblet)
     }
 
     IncreaseAccountResourceUsageLease(joblet->DiskRequestAccount, joblet->DiskQuota);
+    UpdatePathMountedNbdAccountResourceUsageLeases(joblet, /*increase*/ true);
 
     ReportJobCookieToArchive(joblet);
     ReportJobCollectiveInfo(joblet);
@@ -5368,6 +5475,24 @@ void TOperationControllerBase::IncreaseAccountResourceUsageLease(const std::opti
     YT_VERIFY(!info.DiskQuota.DiskSpaceWithoutMedium.has_value());
 }
 
+void TOperationControllerBase::UpdatePathMountedNbdAccountResourceUsageLeases(const TJobletPtr& joblet, bool increase)
+{
+    const auto& userJobSpec = joblet->Task->GetUserJobSpec();
+    if (!userJobSpec) {
+        return;
+    }
+
+    for (const auto& [_, volume] : userJobSpec->NbdVolumes) {
+        if (!volume->Account) {
+            continue;
+        }
+
+        YT_VERIFY(volume->MediumIndex);
+        auto quota = NScheduler::CreateDiskQuota(*volume->MediumIndex, volume->DiskSpace);
+        IncreaseAccountResourceUsageLease(volume->Account, increase ? quota : -quota);
+    }
+}
+
 void TOperationControllerBase::UpdateAccountResourceUsageLeases()
 {
     for (const auto& [account, info] : AccountResourceUsageLeaseMap_) {
@@ -5938,6 +6063,7 @@ void TOperationControllerBase::OnJobFinished(std::unique_ptr<TJobSummary> summar
 
     if (joblet->IsStarted()) {
         IncreaseAccountResourceUsageLease(joblet->DiskRequestAccount, -joblet->DiskQuota);
+        UpdatePathMountedNbdAccountResourceUsageLeases(joblet, /*increase*/ false);
     }
 }
 
@@ -7994,11 +8120,16 @@ void TOperationControllerBase::CollectTotals()
     }
 }
 
-bool TOperationControllerBase::HasDiskRequestsWithSpecifiedAccount() const
+bool TOperationControllerBase::HasDiskRequestsOrNbdVolumesWithSpecifiedAccount() const
 {
     for (const auto& userJobSpec : GetUserJobSpecs()) {
         if (userJobSpec->DiskRequest && userJobSpec->DiskRequest->Account) {
             return true;
+        }
+        for (const auto& [_, volume] : userJobSpec->NbdVolumes) {
+            if (volume->Account) {
+                return true;
+            }
         }
     }
     return false;
@@ -8009,11 +8140,8 @@ void TOperationControllerBase::InitAccountResourceUsageLeases()
     THashSet<std::string> accounts;
 
     for (const auto& userJobSpec : GetUserJobSpecs()) {
-        if (auto& diskRequest = userJobSpec->DiskRequest) {
+        if (auto& diskRequest = userJobSpec->DiskRequest; diskRequest && diskRequest->MediumName) {
             auto mediumDirectory = GetMediumDirectory();
-            if (!diskRequest->MediumName) {
-                continue;
-            }
             auto mediumName = *diskRequest->MediumName;
             auto* mediumDescriptor = mediumDirectory->FindByName(mediumName);
             if (!mediumDescriptor) {
@@ -8033,6 +8161,26 @@ void TOperationControllerBase::InitAccountResourceUsageLeases()
             }
             if (diskRequest->Account) {
                 accounts.insert(*diskRequest->Account);
+            }
+        }
+        for (const auto& [_, volume] : userJobSpec->NbdVolumes) {
+            if (volume->NbdDisk->DynamicTable) {
+                continue;
+            }
+
+            auto mediumName = *volume->MediumName;
+            auto* mediumDescriptor = GetMediumDirectory()->FindByName(mediumName);
+            if (!mediumDescriptor) {
+                THROW_ERROR_EXCEPTION("Unknown medium %Qv", mediumName);
+            }
+            volume->MediumIndex = mediumDescriptor->Index;
+
+            if (Config_->ObligatoryAccountMedia.contains(mediumName) && !volume->Account) {
+                THROW_ERROR_EXCEPTION("Account must be specified for data node NBD volume with given medium")
+                    << TErrorAttribute("medium_name", mediumName);
+            }
+            if (volume->Account) {
+                accounts.insert(*volume->Account);
             }
         }
     }
@@ -10293,6 +10441,34 @@ void TOperationControllerBase::InitUserJobSpecTemplate(
         ToProto(jobSpec->mutable_disk_request(), *diskRequest);
         if (diskRequest->InodeCount) {
             jobSpec->set_inode_limit(*diskRequest->InodeCount);
+        }
+    }
+    for (const auto& mount : jobSpecConfig->NbdMounts) {
+        const auto& volume = GetOrCrash(jobSpecConfig->NbdVolumes, mount->VolumeId);
+        auto* protoVolume = jobSpec->add_nbd_volumes();
+        protoVolume->set_volume_id(mount->VolumeId);
+        protoVolume->set_disk_space(volume->DiskSpace);
+        protoVolume->set_mount_path(mount->MountPath);
+        if (const auto& dynamicTable = volume->NbdDisk->DynamicTable) {
+            auto* protoTable = protoVolume->mutable_dynamic_table();
+            protoTable->set_table_path(dynamicTable->TablePath);
+            protoTable->set_block_size(dynamicTable->BlockSize);
+            protoTable->set_max_cached_block_count(dynamicTable->MaxCachedBlockCount);
+            protoTable->set_read_batch_size(dynamicTable->ReadBatchSize);
+            protoTable->set_write_batch_size(dynamicTable->WriteBatchSize);
+        } else {
+            YT_VERIFY(volume->MediumIndex);
+            protoVolume->set_medium_index(*volume->MediumIndex);
+            auto* protoDisk = protoVolume->mutable_data_node_nbd_disk();
+            protoDisk->set_data_node_rpc_timeout(ToProto(volume->NbdDisk->DataNodeRpcTimeout));
+            protoDisk->set_master_rpc_timeout(ToProto(volume->NbdDisk->MasterRpcTimeout));
+            protoDisk->set_min_data_node_count(volume->NbdDisk->MinDataNodeCount);
+            protoDisk->set_max_data_node_count(volume->NbdDisk->MaxDataNodeCount);
+            protoDisk->set_data_node_nbd_service_rpc_timeout(ToProto(volume->NbdDisk->DataNodeNbdServiceRpcTimeout));
+            protoDisk->set_data_node_nbd_service_make_timeout(ToProto(volume->NbdDisk->DataNodeNbdServiceMakeTimeout));
+            if (volume->NbdDisk->DataNodeAddress) {
+                protoDisk->set_data_node_address(*volume->NbdDisk->DataNodeAddress);
+            }
         }
     }
     if (jobSpecConfig->InterruptionSignal) {

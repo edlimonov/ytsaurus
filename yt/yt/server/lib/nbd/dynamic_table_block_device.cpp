@@ -16,6 +16,9 @@
 
 #include <util/digest/city.h>
 
+#include <list>
+#include <unordered_map>
+
 namespace NYT::NNbd {
 
 using namespace NConcurrency;
@@ -26,6 +29,9 @@ using namespace NTransactionClient;
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TDynamicTableBlockDeviceTag { };
+
+static constexpr i64 DeviceSizeBlockId = -1;
+static constexpr i64 BlockSizeBlockId = -2;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -70,6 +76,7 @@ public:
             auto it = BlockCache_.find(blockId);
             if (it != BlockCache_.end()) {
                 blockPayload = it->second;
+                TouchBlock(blockId);
             } else {
                 blocksToRead.emplace(blockId, TSharedMutableRef::MakeEmpty());
             }
@@ -78,7 +85,7 @@ public:
         if (!blocksToRead.empty()) {
             // Read blocks from the table.
             TSharedRange<TUnversionedRow> rows;
-            if (blocksToRead.begin()->first == blocksToRead.rbegin()->first + std::ssize(blocksToRead) - 1) {
+            if (blocksToRead.begin()->first + std::ssize(blocksToRead) - 1 == blocksToRead.rbegin()->first) {
                 // The range is contiguous.
                 rows = SelectRows(blocksToRead, options.Cookie);
             } else {
@@ -94,15 +101,19 @@ public:
                 YT_VERIFY(blocksToRead.contains(blockId));
                 blocks[blockId] = blockPayload;
                 BlockCache_[blockId] = blockPayload;
+                TouchBlock(blockId);
             }
 
             for (auto& [blockId, blockPayload] : blocks) {
                 if (blockPayload.empty() && fillEmptyBlocksWithZeros) {
                     blockPayload = TSharedMutableRef::Allocate<TDynamicTableBlockDeviceTag>(DeviceConfig_->BlockSize, {.InitializeStorage = true});
                     BlockCache_[blockId] = blockPayload;
+                    TouchBlock(blockId);
                 }
             }
         }
+
+        EvictBlocksIfNeeded(options.Cookie);
 
         YT_LOG_DEBUG("Finish reading blocks (Blocks: %v, FillEmptyBlocksWithZeros: %v, Cookie: %x)",
             blocks.size(),
@@ -125,9 +136,12 @@ public:
         for (auto& [blockId, blockPayload] : blocks) {
             BlockCache_[blockId] = blockPayload;
             DirtyBlocks_.insert(blockId);
+            TouchBlock(blockId);
         }
 
         if (!flush) {
+            EvictBlocksIfNeeded(options.Cookie);
+
             YT_LOG_DEBUG("Finish writing blocks (Blocks: %v, Flush: %v, Cookie: %x)",
                 blocks.size(),
                 flush,
@@ -135,44 +149,13 @@ public:
             return;
         }
 
-        YT_LOG_DEBUG("Starting tablet transaction (Cookie: %x)",
-            options.Cookie);
-
-        auto transaction = WaitFor(Client_->StartTransaction(ETransactionType::Tablet))
-            .ValueOrThrow();
-
-        YT_LOG_DEBUG("Started tablet transaction (TransactionId: %v, Cookie: %x)",
-            transaction->GetId(),
-            options.Cookie);
-
-        RowBuffer_->Clear();
-        std::vector<TUnversionedRow> rows;
-        rows.reserve(blocks.size());
-        for (auto& [blockId, blockPayload] : blocks) {
-            TUnversionedRowBuilder builder;
-            builder.AddValue(ToUnversionedValue(DeviceId_, RowBuffer_, DeviceIdColumn_));
-            builder.AddValue(ToUnversionedValue(blockId, RowBuffer_, BlockIdColumn_));
-            builder.AddValue(ToUnversionedValue(ToString(blockPayload), RowBuffer_, BlockPayloadColumn_));
-            rows.push_back(RowBuffer_->CaptureRow(builder.GetRow()));
-        }
-
-        transaction->WriteRows(DeviceConfig_->TablePath, NameTable_, MakeSharedRange(std::move(rows), MakeStrong(this)));
-
-        RowBuffer_->Clear();
-
-        YT_LOG_DEBUG("Start committing tablet transaction (TransactionId: %v, Cookie: %x)",
-            transaction->GetId(),
-            options.Cookie);
-
-        WaitFor(transaction->Commit())
-            .ValueOrThrow();
-
-        YT_LOG_DEBUG("Finish committing tablet transaction (Cookie: %x)",
-            options.Cookie);
+        PersistBlocks(blocks, options.Cookie);
 
         for (auto& [blockId, _] : blocks) {
             DirtyBlocks_.erase(blockId);
         }
+
+        EvictBlocksIfNeeded(options.Cookie);
 
         YT_LOG_DEBUG("Finish writing blocks (Blocks: %v, Flush: %v, Cookie: %x)",
             blocks.size(),
@@ -199,27 +182,212 @@ public:
         return VoidFuture;
     }
 
+    TFuture<std::pair<i64, i64>> ReadDeviceMetadata()
+    {
+        auto rowBuffer = New<TRowBuffer>();
+        std::vector<TLegacyKey> keys;
+        keys.reserve(2);
+
+        for (auto blockId : {DeviceSizeBlockId, BlockSizeBlockId}) {
+            TUnversionedRowBuilder builder;
+            builder.AddValue(ToUnversionedValue(DeviceId_, rowBuffer, DeviceIdColumn_));
+            builder.AddValue(ToUnversionedValue(blockId, rowBuffer, BlockIdColumn_));
+            keys.push_back(rowBuffer->CaptureRow(builder.GetRow()));
+        }
+
+        return Client_->LookupRows(
+            DeviceConfig_->TablePath,
+            NameTable_,
+            MakeSharedRange(std::move(keys), std::move(rowBuffer)))
+            .Apply(BIND([this, this_ = MakeStrong(this)] (const NApi::TUnversionedLookupRowsResult& result) {
+                i64 deviceSize = -1;
+                i64 blockSize = -1;
+
+                for (auto row : result.Rowset->GetRows()) {
+                    auto blockId = FromUnversionedValue<i64>(row[BlockIdColumn_]);
+                    auto blockPayload = FromUnversionedValue<TString>(row[BlockPayloadColumn_]);
+
+                    if (blockId == DeviceSizeBlockId) {
+                        deviceSize = std::stoll(blockPayload);
+                    } else if (blockId == BlockSizeBlockId) {
+                        blockSize = std::stoll(blockPayload);
+                    } else {
+                        YT_ABORT();
+                    }
+                }
+
+                return std::pair(deviceSize, blockSize);
+            }));
+    }
+
+    TFuture<void> WriteDeviceMetadata()
+    {
+        return Client_->StartTransaction(ETransactionType::Tablet)
+            .Apply(BIND([this, this_ = MakeStrong(this)] (const NApi::ITransactionPtr& transaction) -> TFuture<void> {
+                auto rowBuffer = New<TRowBuffer>();
+                std::vector<TUnversionedRow> rows;
+                rows.reserve(2);
+
+                for (auto [blockId, value] : {
+                    std::pair(DeviceSizeBlockId, ToString(DeviceConfig_->Size)),
+                    std::pair(BlockSizeBlockId, ToString(DeviceConfig_->BlockSize))
+                }) {
+                    TUnversionedRowBuilder builder;
+                    builder.AddValue(ToUnversionedValue(DeviceId_, rowBuffer, DeviceIdColumn_));
+                    builder.AddValue(ToUnversionedValue(blockId, rowBuffer, BlockIdColumn_));
+                    builder.AddValue(ToUnversionedValue(value, rowBuffer, BlockPayloadColumn_));
+                    rows.push_back(rowBuffer->CaptureRow(builder.GetRow()));
+                }
+
+                transaction->WriteRows(
+                    DeviceConfig_->TablePath,
+                    NameTable_,
+                    MakeSharedRange(std::move(rows), rowBuffer));
+
+                return transaction->Commit().AsVoid();
+            }));
+    }
+
 private:
-    // TODO(yuryalekseev): Add support for max cache size.
     const i64 DeviceId_;
     const TDynamicTableBlockDeviceConfigPtr DeviceConfig_;
     const NApi::NNative::IClientPtr Client_;
     const NLogging::TLogger Logger;
 
     const TNameTablePtr NameTable_ = New<TNameTable>();
-    const TRowBufferPtr RowBuffer_ = New<TRowBuffer>();
     int DeviceIdColumn_;
     int BlockIdColumn_;
     int BlockPayloadColumn_;
 
     std::map<i64, TSharedMutableRef> BlockCache_;
     std::unordered_set<i64> DirtyBlocks_;
+    std::list<i64> LruBlocks_;
+    std::unordered_map<i64, std::list<i64>::iterator> BlockToLruIterator_;
 
 private:
+    bool IsBlockCacheLimited() const
+    {
+        return DeviceConfig_->MaxCachedBlockCount > 0;
+    }
+
+    void TouchBlock(i64 blockId)
+    {
+        if (!IsBlockCacheLimited()) {
+            return;
+        }
+
+        auto it = BlockToLruIterator_.find(blockId);
+        if (it != BlockToLruIterator_.end()) {
+            LruBlocks_.splice(LruBlocks_.end(), LruBlocks_, it->second);
+            return;
+        }
+
+        LruBlocks_.push_back(blockId);
+        BlockToLruIterator_[blockId] = std::prev(LruBlocks_.end());
+    }
+
+    void RemoveBlockFromLru(i64 blockId)
+    {
+        auto lruIt = BlockToLruIterator_.find(blockId);
+        if (lruIt == BlockToLruIterator_.end()) {
+            return;
+        }
+
+        LruBlocks_.erase(lruIt->second);
+        BlockToLruIterator_.erase(lruIt);
+    }
+
+    void EvictBlocksIfNeeded(ui64 requestCookie)
+    {
+        if (!IsBlockCacheLimited()) {
+            return;
+        }
+
+        while (std::ssize(BlockCache_) > DeviceConfig_->MaxCachedBlockCount) {
+            std::vector<i64> blockIdsToEvict;
+            std::map<i64, TSharedMutableRef> dirtyBlocksToPersist;
+            auto blockCountToEvict = std::ssize(BlockCache_) - DeviceConfig_->MaxCachedBlockCount;
+
+            for (auto it = LruBlocks_.begin();
+                it != LruBlocks_.end() &&
+                std::ssize(blockIdsToEvict) < blockCountToEvict &&
+                std::ssize(dirtyBlocksToPersist) < DeviceConfig_->WriteBatchSize;
+                ++it)
+            {
+                auto blockId = *it;
+                auto blockIt = BlockCache_.find(blockId);
+                YT_VERIFY(blockIt != BlockCache_.end());
+
+                blockIdsToEvict.push_back(blockId);
+                if (DirtyBlocks_.contains(blockId)) {
+                    dirtyBlocksToPersist.emplace(blockId, blockIt->second);
+                }
+            }
+
+            YT_VERIFY(!blockIdsToEvict.empty());
+
+            if (!dirtyBlocksToPersist.empty()) {
+                YT_LOG_INFO("Flush dirty blocks before eviction (Blocks: %v, RequestCookie: %x)",
+                    dirtyBlocksToPersist.size(),
+                    requestCookie);
+                PersistBlocks(dirtyBlocksToPersist, requestCookie);
+            }
+
+            for (auto blockId : blockIdsToEvict) {
+                if (!DirtyBlocks_.erase(blockId)) {
+                    YT_LOG_INFO("Evict clean block (BlockId: %v, RequestCookie: %x)",
+                        blockId,
+                        requestCookie);
+                }
+
+                RemoveBlockFromLru(blockId);
+                BlockCache_.erase(blockId);
+            }
+        }
+    }
+
+    void PersistBlocks(
+        const std::map<i64, TSharedMutableRef>& blocks,
+        ui64 requestCookie)
+    {
+        YT_LOG_DEBUG("Starting tablet transaction (RequestCookie: %x)",
+            requestCookie);
+
+        auto transaction = WaitFor(Client_->StartTransaction(ETransactionType::Tablet))
+            .ValueOrThrow();
+
+        YT_LOG_DEBUG("Started tablet transaction (TransactionId: %v, RequestCookie: %x)",
+            transaction->GetId(),
+            requestCookie);
+
+        auto rowBuffer = New<TRowBuffer>();
+        std::vector<TUnversionedRow> rows;
+        rows.reserve(blocks.size());
+        for (const auto& [blockId, blockPayload] : blocks) {
+            TUnversionedRowBuilder builder;
+            builder.AddValue(ToUnversionedValue(DeviceId_, rowBuffer, DeviceIdColumn_));
+            builder.AddValue(ToUnversionedValue(blockId, rowBuffer, BlockIdColumn_));
+            builder.AddValue(ToUnversionedValue(ToString(blockPayload), rowBuffer, BlockPayloadColumn_));
+            rows.push_back(rowBuffer->CaptureRow(builder.GetRow()));
+        }
+
+        transaction->WriteRows(DeviceConfig_->TablePath, NameTable_, MakeSharedRange(std::move(rows), rowBuffer));
+
+        YT_LOG_DEBUG("Start committing tablet transaction (TransactionId: %v, RequestCookie: %x)",
+            transaction->GetId(),
+            requestCookie);
+
+        WaitFor(transaction->Commit())
+            .ValueOrThrow();
+
+        YT_LOG_DEBUG("Finish committing tablet transaction (RequestCookie: %x)",
+            requestCookie);
+    }
+
     TSharedRange<TUnversionedRow> SelectRows(const std::map<i64, TSharedMutableRef>& blocksToRead, ui64 cookie)
     {
         YT_VERIFY(!blocksToRead.empty());
-        YT_VERIFY(blocksToRead.begin()->first == blocksToRead.rbegin()->first + std::ssize(blocksToRead) - 1);
+        YT_VERIFY(blocksToRead.begin()->first + std::ssize(blocksToRead) - 1 == blocksToRead.rbegin()->first);
 
         YT_LOG_DEBUG("Start select (Blocks: %v, Cookie: %x)",
             blocksToRead.size(),
@@ -246,26 +414,24 @@ private:
     {
         YT_VERIFY(!blocksToRead.empty());
 
-        RowBuffer_->Clear();
+        auto rowBuffer = New<TRowBuffer>();
 
         std::vector<TLegacyKey> keys;
         keys.reserve(blocksToRead.size());
         for (const auto& [blockId, _] : blocksToRead) {
             TUnversionedRowBuilder builder;
-            builder.AddValue(ToUnversionedValue(DeviceId_, RowBuffer_, DeviceIdColumn_));
-            builder.AddValue(ToUnversionedValue(blockId, RowBuffer_, BlockIdColumn_));
-            keys.push_back(RowBuffer_->CaptureRow(builder.GetRow()));
+            builder.AddValue(ToUnversionedValue(DeviceId_, rowBuffer, DeviceIdColumn_));
+            builder.AddValue(ToUnversionedValue(blockId, rowBuffer, BlockIdColumn_));
+            keys.push_back(rowBuffer->CaptureRow(builder.GetRow()));
         }
 
         YT_LOG_DEBUG("Start lookup (Blocks: %v, Cookie: %x)",
             keys.size(),
             cookie);
 
-        auto rows = WaitFor(Client_->LookupRows(DeviceConfig_->TablePath, NameTable_, MakeSharedRange(std::move(keys), MakeStrong(this))))
+        auto rows = WaitFor(Client_->LookupRows(DeviceConfig_->TablePath, NameTable_, MakeSharedRange(std::move(keys), rowBuffer)))
             .ValueOrThrow()
             .Rowset->GetRows();
-
-        RowBuffer_->Clear();
 
         YT_LOG_DEBUG("Finish lookup (Blocks: %v, Cookie: %x)",
             rows.size(),
@@ -424,101 +590,79 @@ public:
         YT_LOG_INFO("Start initialization of dynamic table block device (TablePath: %v)",
             DeviceConfig_->TablePath);
 
-        // Check that the table does exist.
-        auto tableExists = WaitFor(Client_->NodeExists(DeviceConfig_->TablePath))
-            .ValueOrThrow();
+        return Client_->NodeExists(DeviceConfig_->TablePath)
+            .Apply(BIND([this, this_ = MakeStrong(this)] (bool tableExists) -> TFuture<void> {
+                if (!tableExists) {
+                    THROW_ERROR_EXCEPTION("Table with NBD devices %v does not exist",
+                        DeviceConfig_->TablePath);
+                }
 
-        if (!tableExists) {
-            THROW_ERROR_EXCEPTION("Table with NBD devices %v does not exist",
-                DeviceConfig_->TablePath);
-        }
+                NApi::TGetNodeOptions options{
+                    .Attributes = {"dynamic", "tablet_state"},
+                };
+                return Client_->GetNode(DeviceConfig_->TablePath, options)
+                    .Apply(BIND([this, this_ = MakeStrong(this)] (const NYson::TYsonString& rsp) -> TFuture<void> {
+                        auto rspNode = NYTree::ConvertTo<NYTree::INodePtr>(rsp);
+                        const auto& attributes = rspNode->Attributes();
+                        auto tableIsDynamic = attributes.Find<bool>("dynamic").value_or(false);
+                        if (!tableIsDynamic) {
+                            THROW_ERROR_EXCEPTION("Table with NBD devices %v is not dynamic",
+                                DeviceConfig_->TablePath);
+                        }
 
-        // Check that the table is indeed dynamic and is mounted.
-        NApi::TGetNodeOptions options{
-            .Attributes = {"dynamic", "tablet_state"},
-        };
-        auto rsp = WaitFor(Client_->GetNode(DeviceConfig_->TablePath, options))
-            .ValueOrThrow();
-        auto rspNode = NYTree::ConvertTo<NYTree::INodePtr>(rsp);
-        const auto& attributes = rspNode->Attributes();
-        auto tableIsDynamic = attributes.Find<bool>("dynamic").value_or(false);
-        if (!tableIsDynamic) {
-            THROW_ERROR_EXCEPTION("Table with NBD devices %v is not dynamic",
-                DeviceConfig_->TablePath);
-        }
-        auto tabletState = attributes.Find<ETabletState>("tablet_state").value_or(ETabletState::Unmounted);
-        if (tabletState != ETabletState::Mounted) {
-            THROW_ERROR_EXCEPTION("Table with NBD devices %v is not mounted",
-                DeviceConfig_->TablePath);
-        }
+                        auto tabletState = attributes.Find<ETabletState>("tablet_state").value_or(ETabletState::Unmounted);
+                        if (tabletState != ETabletState::Mounted) {
+                            THROW_ERROR_EXCEPTION("Table with NBD devices %v is not mounted",
+                                DeviceConfig_->TablePath);
+                        }
 
-        // Initialize device and block sizes.
-        i64 deviceSize = -1, blockSize = -1;
-        auto blocks = BlockCache_->ReadBlocks({{DeviceSizeBlockId, {}}, {BlockSizeBlockId, {}}}, false /*fillEmptyBlocksWithZeros*/, {.Cookie = 0} /*options*/);
-        for (auto& [blockId, blockPayload]: blocks) {
-            YT_VERIFY(blockId == DeviceSizeBlockId || blockId == BlockSizeBlockId);
+                        return BlockCache_->ReadDeviceMetadata()
+                            .Apply(BIND([this, this_ = MakeStrong(this)] (std::pair<i64, i64> metadata) -> TFuture<void> {
+                                auto [deviceSize, blockSize] = metadata;
+                                YT_VERIFY((deviceSize == -1 && blockSize == -1) || (deviceSize != -1 && blockSize != -1));
 
-            if (blockPayload.empty()) {
-                continue;
-            }
+                                if (blockSize == -1) {
+                                    YT_LOG_INFO("Save device and block sizes (DeviceSize: %v, BlockSize: %v, TablePath: %v)",
+                                        DeviceConfig_->Size,
+                                        DeviceConfig_->BlockSize,
+                                        DeviceConfig_->TablePath);
 
-            if (blockId == DeviceSizeBlockId) {
-                deviceSize = std::stoll(ToString(blockPayload));
-            }
+                                    return BlockCache_->WriteDeviceMetadata()
+                                        .Apply(BIND([this, this_ = MakeStrong(this)] {
+                                            YT_LOG_INFO("Finish initialization of dynamic table block device (TablePath: %v)",
+                                                DeviceConfig_->TablePath);
+                                        }));
+                                }
 
-            if (blockId == BlockSizeBlockId) {
-                blockSize = std::stoll(ToString(blockPayload));
-            }
-        }
+                                if (deviceSize != DeviceConfig_->Size) {
+                                    THROW_ERROR_EXCEPTION("Device size from config %Ql does not match the actual device size %Ql of device %Qv",
+                                        DeviceConfig_->Size,
+                                        deviceSize,
+                                        DeviceId_);
+                                }
 
-        YT_VERIFY((deviceSize == -1 && blockSize == -1) || (deviceSize != -1 && blockSize != -1));
+                                if (blockSize != DeviceConfig_->BlockSize) {
+                                    THROW_ERROR_EXCEPTION("Block size from config %Ql does not match the actual block size %Ql of device %Qv",
+                                        DeviceConfig_->BlockSize,
+                                        blockSize,
+                                        DeviceId_);
+                                }
 
-        if (blockSize == -1) {
-            YT_LOG_INFO("Save device and block sizes (DeviceSize: %v, BlockSize: %v, TablePath: %v)",
-                DeviceConfig_->Size,
-                DeviceConfig_->BlockSize,
-                DeviceConfig_->TablePath);
+                                YT_LOG_INFO("Finish initialization of dynamic table block device (TablePath: %v)",
+                                    DeviceConfig_->TablePath);
 
-            blocks[DeviceSizeBlockId] = TSharedMutableRef::MakeCopy<TDynamicTableBlockDeviceTag>(TSharedRef::FromString(ToString(DeviceConfig_->Size)));
-            blocks[BlockSizeBlockId] = TSharedMutableRef::MakeCopy<TDynamicTableBlockDeviceTag>(TSharedRef::FromString(ToString(DeviceConfig_->BlockSize)));
-            BlockCache_->WriteBlocks(std::move(blocks), true /*flush*/, {.Cookie = 0} /*options*/);
-
-            YT_LOG_INFO("Finish initialization of dynamic table block device (TablePath: %v)",
-                DeviceConfig_->TablePath);
-
-            return VoidFuture;
-        }
-
-        // Validate device and block sizes.
-        if (deviceSize != DeviceConfig_->Size) {
-            THROW_ERROR_EXCEPTION("Device size from config %Ql does not match the actual device size %Ql of device %Qv",
-                DeviceConfig_->Size,
-                deviceSize,
-                DeviceId_);
-        }
-
-        if (blockSize != DeviceConfig_->BlockSize) {
-            THROW_ERROR_EXCEPTION("Block size from config %Ql does not match the actual block size %Ql of device %Qv",
-                DeviceConfig_->BlockSize,
-                blockSize,
-                DeviceId_);
-        }
-
-        YT_LOG_INFO("Finish initialization of dynamic table block device (TablePath: %v)",
-            DeviceConfig_->TablePath);
-
-        return VoidFuture;
+                                return VoidFuture;
+                            }));
+                    }));
+            }));
     }
 
     TFuture<void> Finalize() override
     {
-        return VoidFuture;
+        return Flush();
     }
 
 private:
-    static constexpr i64 DeviceSizeBlockId = -1;
-    static constexpr i64 BlockSizeBlockId = -2;
-
     const i64 DeviceId_;
     const TDynamicTableBlockDeviceConfigPtr DeviceConfig_;
     const NApi::NNative::IClientPtr Client_;

@@ -24,6 +24,15 @@ message TDiskQuota
 
 message TNbdDisk
 {
+    message TDynamicTableNbdDisk
+    {
+        required string table_path = 1;
+        required int64 block_size = 2;
+        optional int64 max_cached_block_count = 3 [default = 1024];
+        optional int64 read_batch_size = 4 [default = 16];
+        optional int64 write_batch_size = 5 [default = 16];
+    }
+
     //! Params to connect to chosen data nodes.
     optional int64 data_node_rpc_timeout = 1 [default = 10000];
     //! Address of data node that hosts NBD chunk.
@@ -37,6 +46,7 @@ message TNbdDisk
     //! Params for NBD requests to data nodes.
     optional int64 data_node_nbd_service_rpc_timeout = 6 [default = 10000];
     optional int64 data_node_nbd_service_make_timeout = 7 [default = 10000];
+    optional TDynamicTableNbdDisk dynamic_table_nbd_disk = 10000;
 }
 
 message TDiskRequest

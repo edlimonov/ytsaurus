@@ -62,6 +62,10 @@ DEFINE_REFCOUNTED_TYPE(IVolume)
 struct IVolumeManager
     : public virtual TRefCounted
 {
+    virtual TFuture<IVolumePtr> PreparePathMountedNbdVolume(
+        const TPathMountedNbdVolumeData& data,
+        TJobId jobId) = 0;
+
     virtual TFuture<IVolumePtr> PrepareVolume(
         const std::vector<NDataNode::TArtifactKey>& artifactKeys,
         const TVolumePreparationOptions& options) = 0;
